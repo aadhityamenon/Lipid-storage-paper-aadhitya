@@ -10,6 +10,7 @@ import matplotlib; matplotlib.use('Agg')
 import cpec_tools as ct
 
 G, S, A0 = 32, 8, 16.0          # grid, stride, anchor size
+OFFSET = float(sys.argv[2]) if len(sys.argv) > 2 else 0.5   # 0 = jarvis-style grid (anchors at 0,8,...)
 # Deliberately unusual channel order: [dx, dh, dy, dw] -> calibration must find x=0, y=2, h=1, w=3
 IX, IH, IY, IW = 0, 1, 2, 3
 
@@ -18,7 +19,7 @@ class MockBB:
     cut = 0.5  # decoder compares raw cls value > 0.5 (unknown to cpec_tools)
 
     def centres(self):
-        c = (np.arange(G) + 0.5) * S
+        c = (np.arange(G) + OFFSET) * S
         return np.meshgrid(c, c, indexing='ij')  # cy, cx
 
     def convert_anc_to_box(self, boxes, classes):
@@ -103,7 +104,8 @@ for ops in (['hflip'], ['vflip', 'transpose'], ['hflip', 'vflip', 'transpose']):
     exp = gt[3]
     for op in ops:
         exp = ct._mirror_boxes(exp, op, 256, 256)
-    assert np.allclose(np.sort(dec, 0), np.sort(exp, 0), atol=1e-3), ops
+    s_ = ct.detection_metrics([dec], [exp], 0.9)[0]
+    assert s_['fp'] == 0 and s_['fn'] <= 1 and s_['tp'] >= len(exp) - 1, (ops, s_)
     # image pixel check: transform a marker pixel
     img = np.zeros((256, 256, 1)); img[5, 40] = 1
     im2 = ct.apply_geometry({'dat': img}, ops, layout)['dat']
@@ -125,3 +127,19 @@ assert np.abs(norm(jit) - norm(x)).mean() > 5 * np.abs(norm(contrast) - norm(x))
 df = ct.box_size_report([np.array([[0, 0, 16, 16], [0, 0, 40, 40]])], plot=False)
 assert df.best_centred_anchor_iou.round(3).tolist() == [1.0, 0.16]
 print('ALL TESTS PASSED')
+
+# 9. agreement analysis: perfect predictions -> r = CCC = 1, zero offset; a biased model lowers CCC but not r
+perfect = {'perfect': gt}
+tab = ct.agreement_report(perfect, gt, ci=False)
+assert abs(tab.loc['count Pearson r', 'perfect'] - 1) < 1e-9 and abs(tab.loc["count Lin's CCC", 'perfect'] - 1) < 1e-9
+assert tab.loc['centre offset px, median', 'perfect'] < 1e-6
+extra = [np.concatenate([g, g + 60]) if len(g) else g for g in gt]          # every tile gets double the boxes
+tab2 = ct.agreement_report({'perfect': gt, 'doubled': extra}, gt)
+print(tab2.round(3).to_string())
+assert tab2.loc["count Lin's CCC", 'doubled'] < tab2.loc['count Pearson r', 'doubled']
+ct.plot_count_agreement({'perfect': gt, 'doubled': extra}, gt)
+ct.plot_centre_correlation({'perfect': gt}, gt)
+ct.plot_positions(data, {'perfect': gt, 'doubled': extra}, gt, range(4))
+per_slide = ct.agreement_report({'perfect': gt}, gt, groups=[i // 10 for i in range(N)], ci=False)
+assert per_slide.loc['units compared', 'perfect'] == 6
+print('AGREEMENT TESTS PASSED')

@@ -499,3 +499,226 @@ def reencode_targets(data, old_bb, new_bb):
     for k, v in new.items():
         print(k, v.shape)
     return new
+
+
+# ----------------------------------------------------------------------------------------------
+# 5. agreement between manual annotation and model detections
+# ----------------------------------------------------------------------------------------------
+def _centres(b):
+    b = _as_boxes(b)
+    return np.stack([(b[:, 0] + b[:, 2]) / 2, (b[:, 1] + b[:, 3]) / 2], 1) if len(b) else np.zeros((0, 2))
+
+
+def _rank(a):
+    order = np.argsort(a, kind='mergesort'); r = np.empty(len(a)); r[order] = np.arange(len(a))
+    for v in np.unique(a):                      # average ranks for ties
+        m = a == v; r[m] = r[m].mean()
+    return r
+
+
+def _pearson(a, b):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    if len(a) < 3 or a.std() == 0 or b.std() == 0:
+        return np.nan
+    return float(np.corrcoef(a, b)[0, 1])
+
+
+def _lin_ccc(a, b):
+    """Lin's concordance correlation: like Pearson r, but also penalises bias (1 only if model == manual)."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    return float(2 * np.cov(a, b, bias=True)[0, 1] / (a.var() + b.var() + (a.mean() - b.mean()) ** 2 + 1e-12))
+
+
+def _boot_ci(f, a, b, n=1000, seed=0):
+    rng = np.random.default_rng(seed); a, b = np.asarray(a), np.asarray(b); vals = []
+    for _ in range(n):
+        i = rng.integers(0, len(a), len(a)); v = f(a[i], b[i])
+        if np.isfinite(v):
+            vals.append(v)
+    return (float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))) if vals else (np.nan, np.nan)
+
+
+def count_table(pred_boxes, true_boxes, groups=None):
+    """Per-tile (or per-group, e.g. per-slide) CPEC counts: manual vs model."""
+    df = pd.DataFrame(dict(manual=[len(_as_boxes(t)) for t in true_boxes],
+                           model=[len(_as_boxes(p)) for p in pred_boxes]))
+    if groups is not None:
+        df['group'] = list(groups)
+        df = df.groupby('group')[['manual', 'model']].sum().reset_index()
+    return df
+
+
+def matched_centres(pred_boxes, true_boxes, iou_thr=0.5):
+    """One row per CPEC: manual centre, matched model centre (NaN if missed), plus unmatched model detections."""
+    rows = []
+    for i, (p, t) in enumerate(zip(pred_boxes, true_boxes)):
+        p, t = _as_boxes(p), _as_boxes(t)
+        cp, ct_ = _centres(p), _centres(t)
+        tp_p, tp_t, fp, fn, ious = match_boxes(p, t, iou_thr)
+        for pi, ti, iou in zip(tp_p, tp_t, ious):
+            rows.append(dict(tile=i, status='matched', y_manual=ct_[ti, 0], x_manual=ct_[ti, 1],
+                             y_model=cp[pi, 0], x_model=cp[pi, 1], iou=iou))
+        for ti in fn:
+            rows.append(dict(tile=i, status='missed', y_manual=ct_[ti, 0], x_manual=ct_[ti, 1],
+                             y_model=np.nan, x_model=np.nan, iou=0.0))
+        for pi in fp:
+            rows.append(dict(tile=i, status='false positive', y_manual=np.nan, x_manual=np.nan,
+                             y_model=cp[pi, 0], x_model=cp[pi, 1], iou=0.0))
+    df = pd.DataFrame(rows)
+    if len(df):
+        df['offset_px'] = np.hypot(df.y_model - df.y_manual, df.x_model - df.x_manual)
+    return df
+
+
+def agreement_report(models, true_boxes, iou_thr=0.5, groups=None, ci=True):
+    """
+    models: {name: per-tile predicted boxes}. Returns a table (one column per model) with detection metrics,
+    count agreement (Pearson r, Spearman rho, Lin's CCC, bias, MAE) and localisation error of matched CPECs.
+    groups: optional per-tile labels (e.g. slide id) to compute count agreement per slide instead of per tile.
+    """
+    out = {}
+    for name, pred in models.items():
+        s, _ = detection_metrics(pred, true_boxes, iou_thr)
+        c = count_table(pred, true_boxes, groups)
+        m = matched_centres(pred, true_boxes, iou_thr)
+        mm = m[m.status == 'matched']
+        r = _pearson(c.manual, c.model)
+        col = {
+            'CPECs, manual': int(c.manual.sum()),
+            'CPECs, model': int(c.model.sum()),
+            'true positives': s['tp'], 'false positives': s['fp'], 'missed (false negatives)': s['fn'],
+            'precision': s['precision'], 'recall (sensitivity)': s['recall'], 'F1': s['f1'],
+            'count Pearson r': r,
+            'count Spearman rho': _pearson(_rank(c.manual.values), _rank(c.model.values)),
+            "count Lin's CCC": _lin_ccc(c.manual, c.model),
+            'count R^2': r ** 2 if np.isfinite(r) else np.nan,
+            'count bias (model - manual), mean': float((c.model - c.manual).mean()),
+            'count MAE': float((c.model - c.manual).abs().mean()),
+            'units compared': len(c),
+            'centre x Pearson r (matched)': _pearson(mm.x_manual, mm.x_model),
+            'centre y Pearson r (matched)': _pearson(mm.y_manual, mm.y_model),
+            'centre offset px, median': float(mm.offset_px.median()) if len(mm) else np.nan,
+            'centre offset px, 95th pct': float(mm.offset_px.quantile(.95)) if len(mm) else np.nan,
+            'box IoU, median (matched)': float(mm.iou.median()) if len(mm) else np.nan,
+        }
+        if ci and len(c) >= 10:
+            lo, hi = _boot_ci(_pearson, c.manual.values, c.model.values)
+            col['count Pearson r 95% CI'] = f'{lo:.3f} to {hi:.3f}'
+            lo, hi = _boot_ci(_lin_ccc, c.manual.values, c.model.values)
+            col["count Lin's CCC 95% CI"] = f'{lo:.3f} to {hi:.3f}'
+        out[name] = col
+    return pd.DataFrame(out)
+
+
+def plot_count_agreement(models, true_boxes, groups=None, unit='tile'):
+    """Manual vs model CPEC counts (one panel per model) and Bland-Altman plots underneath."""
+    n = len(models)
+    fig, ax = plt.subplots(2, n, figsize=(4.6 * n, 8.6), squeeze=False)
+    for j, (name, pred) in enumerate(models.items()):
+        c = count_table(pred, true_boxes, groups)
+        # integer counts overlap heavily: size markers by how many units share each point
+        pts = c.groupby(['manual', 'model']).size().reset_index(name='n')
+        a = ax[0, j]
+        a.scatter(pts.manual, pts.model, s=12 + 60 * np.sqrt(pts.n / pts.n.max()), alpha=.6, color='C0', lw=0)
+        hi = max(c.manual.max(), c.model.max()) + 1
+        a.plot([0, hi], [0, hi], 'k--', lw=1, label='perfect agreement')
+        if len(c) > 2 and c.manual.std() > 0:
+            k, b0 = np.polyfit(c.manual, c.model, 1)
+            a.plot([0, hi], [b0, b0 + k * hi], color='C3', lw=1.5, label=f'fit: y = {k:.2f}x + {b0:.2f}')
+        a.set_xlim(-.5, hi); a.set_ylim(-.5, hi); a.set_aspect('equal')
+        a.set_xlabel(f'manual CPECs per {unit}'); a.set_ylabel(f'model CPECs per {unit}')
+        a.set_title(f"{name}\nr = {_pearson(c.manual, c.model):.3f}   CCC = {_lin_ccc(c.manual, c.model):.3f}")
+        a.legend(fontsize=8, loc='upper left')
+        mean, diff = (c.manual + c.model) / 2, c.model - c.manual
+        md, sd = diff.mean(), diff.std()
+        b = ax[1, j]
+        b.scatter(mean, diff, s=18, alpha=.3, color='C0', lw=0)
+        for y, ls in [(md, '-'), (md + 1.96 * sd, '--'), (md - 1.96 * sd, '--')]:
+            b.axhline(y, color='C3', ls=ls, lw=1)
+        b.axhline(0, color='k', lw=.5)
+        b.set_xlabel(f'mean of manual and model count per {unit}'); b.set_ylabel('model - manual')
+        b.set_title(f'Bland-Altman: bias {md:+.2f}, 95% limits {md - 1.96 * sd:+.2f} to {md + 1.96 * sd:+.2f}',
+                    fontsize=9)
+    plt.tight_layout(); plt.show()
+
+
+def plot_centre_correlation(models, true_boxes, iou_thr=0.5):
+    """Manual vs model centre coordinates for every matched CPEC (x and y), one row per model."""
+    n = len(models)
+    fig, ax = plt.subplots(n, 3, figsize=(13, 4.2 * n), squeeze=False)
+    for j, (name, pred) in enumerate(models.items()):
+        m = matched_centres(pred, true_boxes, iou_thr); mm = m[m.status == 'matched']
+        for k, axis in enumerate(['x', 'y']):
+            a = ax[j, k]
+            a.scatter(mm[f'{axis}_manual'], mm[f'{axis}_model'], s=5, alpha=.3, color='C0', lw=0)
+            a.plot([0, 256], [0, 256], 'k--', lw=1); a.set_aspect('equal')
+            a.set_xlabel(f'manual {axis} (px)'); a.set_ylabel(f'model {axis} (px)')
+            a.set_title(f'{name}: {axis} position, r = {_pearson(mm[f"{axis}_manual"], mm[f"{axis}_model"]):.4f}')
+        a = ax[j, 2]
+        a.hist(mm.offset_px, bins=np.arange(0, 16.5, .5), color='C0')
+        a.axvline(mm.offset_px.median(), color='C3', ls='--', label=f'median {mm.offset_px.median():.1f} px')
+        a.set_xlabel('distance between manual and model centre (px)'); a.set_ylabel('CPECs')
+        a.set_title(f'{name}: localisation error (matched CPECs)'); a.legend()
+    plt.tight_layout(); plt.show()
+
+
+def plot_positions(data, models, true_boxes, tiles, iou_thr=0.5, ncols=4, size=4.2, show_image=True):
+    """
+    x-y map of every CPEC in the chosen tiles: manual centres (circles) vs each model's detections.
+    Filled = matched, x = false positive, hollow red circle = missed. Lines join matched pairs.
+    """
+    tiles = list(tiles); names = list(models)
+    marks = ['^', 's', 'D', 'v']
+    imgs = None
+    if show_image and data is not None:
+        imgs = np.asarray(data['dat']); imgs = imgs.reshape((-1,) + imgs.shape[-3:])
+    nrows = int(np.ceil(len(tiles) / ncols))
+    fig, axes = plt.subplots(nrows, ncols, figsize=(size * ncols, size * nrows), squeeze=False)
+    for a in axes.ravel():
+        a.axis('off')
+    for a, i in zip(axes.ravel(), tiles):
+        a.axis('on'); a.set_xlim(0, 256); a.set_ylim(256, 0); a.set_aspect('equal')
+        if imgs is not None:
+            img = imgs[i][..., :3].astype(float); img = (img - img.min()) / (np.ptp(img) + 1e-9)
+            a.imshow(img, alpha=.55, extent=(0, 256, 256, 0))
+        t = _centres(true_boxes[i])
+        a.scatter(t[:, 1], t[:, 0], s=70, facecolors='none', edgecolors='k', lw=1.2, label='manual', zorder=3)
+        title = [f'tile {i}: manual {len(t)}']
+        for j, name in enumerate(names):
+            p = _as_boxes(models[name][i]); cp = _centres(p)
+            tp_p, tp_t, fp, fn, _ = match_boxes(p, _as_boxes(true_boxes[i]), iou_thr)
+            col = f'C{j}'
+            for pi, ti in zip(tp_p, tp_t):
+                a.plot([t[ti, 1], cp[pi, 1]], [t[ti, 0], cp[pi, 0]], color=col, lw=.8)
+            if tp_p:
+                a.scatter(cp[tp_p, 1], cp[tp_p, 0], s=22, marker=marks[j % 4], color=col, label=f'{name} matched', zorder=4)
+            if fp:
+                a.scatter(cp[fp, 1], cp[fp, 0], s=40, marker='x', color=col, label=f'{name} false pos.', zorder=4)
+            if fn:
+                a.scatter(t[fn, 1], t[fn, 0], s=110, facecolors='none', edgecolors=col, lw=1.6, ls='--',
+                          label=f'{name} missed', zorder=2)
+            title.append(f'{name} {len(p)}')
+        a.set_title(' | '.join(title), fontsize=8); a.tick_params(labelsize=7)
+    seen = {}
+    for a in axes.ravel():
+        for h, l in zip(*a.get_legend_handles_labels()):
+            seen.setdefault(l, h)
+    fig.legend(list(seen.values()), list(seen.keys()), loc='lower center', ncol=min(len(seen), 7), fontsize=8)
+    plt.tight_layout(rect=(0, .04, 1, 1)); plt.show()
+
+
+def detections_for(model_path, bb, data, score_thr=None, cutoff=None, true_boxes=None, iou_thr=0.5):
+    """
+    Load a saved model and return (per-tile boxes, score_thr). If score_thr is None it is chosen by best F1 on
+    `data` - only do that on the VALIDATION set; on the test set pass the threshold chosen on validation.
+    """
+    model = keras.models.load_model(model_path)
+    preds = predict_logits(model, data)
+    cutoff = cutoff if cutoff is not None else find_decoder_cutoff(bb, preds)
+    if score_thr is None:
+        true_boxes = true_boxes if true_boxes is not None else ground_truth_boxes(bb, data)
+        sw = threshold_sweep(bb, preds, true_boxes, iou_thr=iou_thr, cutoff=cutoff)
+        score_thr = float(sw.loc[sw.f1.idxmax(), 'score_thr'])
+    boxes = decode(bb, preds, score_thr, cutoff)
+    keras.backend.clear_session()
+    return boxes, score_thr
